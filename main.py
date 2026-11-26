@@ -101,17 +101,18 @@ def current_data_version():
 def account_download_status(account_id):
     """Return (download_flag, data_version) for this login account."""
     version = current_data_version()
-    if not ACCOUNT_STATUS_TOKEN:
-        print("[VERIFY] ACCOUNT_STATUS_TOKEN not set; using city download (flag 0)")
-        return 0, version
+    # ACCOUNT_STATUS_TOKEN is optional: sent when set (must then match the 9555
+    # service variable), otherwise the open lookup on 9555 is used.
+    headers = {"X-ATG-Token": ACCOUNT_STATUS_TOKEN} if ACCOUNT_STATUS_TOKEN else {}
     try:
         raw = _http_get("/ATG_ACCOUNT_STATUS/" + urllib.request.quote(account_id, safe=""),
-                        headers={"X-ATG-Token": ACCOUNT_STATUS_TOKEN})
+                        headers=headers)
         status = json.loads(raw)
         if str(status.get("version", "")).isdigit():
             version = str(status["version"])
         flag = 1 if status.get("rewarded") else 0
-        print(f"[VERIFY] account download decision: flag={flag} version={version}")
+        print(f"[VERIFY] account={account_id} download decision: flag={flag} version={version}"
+              f" ({'download at login' if flag else 'in-game city download tip'})")
         return flag, version
     except Exception as exc:
         print("[VERIFY] account status unavailable, using city download (flag 0):", repr(exc))
