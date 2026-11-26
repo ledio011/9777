@@ -50,6 +50,75 @@ ASSET_DIR = os.path.realpath(
 )
 
 
+# ---------------------------------------------------------------------------
+# Resource version + per-account download decision (asked from the 9555 game
+# server, which owns the character database and serves the GitHub RES files).
+#   new account (no character has claimed the download reward yet)
+#       -> downloadFlag 0: enter the game, download from the city tip on 9555
+#          (that character gets the download reward)
+#   existing account (a character already claimed the download reward)
+#       -> downloadFlag 1: download the latest files right here at login
+#          (any NEW character on that account still sees the city tip, shows
+#           "Complete" and claims its own reward)
+# If 9555 cannot be reached, fall back to the old behaviour (flag 0).
+# ---------------------------------------------------------------------------
+import urllib.error
+import urllib.request
+
+RESOURCE_SERVER_URL = os.environ.get(
+    "RESOURCE_SERVER_URL", "https://9555-1-production.up.railway.app").strip().rstrip("/")
+ACCOUNT_STATUS_TOKEN = os.environ.get("ACCOUNT_STATUS_TOKEN", "").strip()
+_VERSION_CACHE = {"value": None, "time": 0.0}
+_VERSION_CACHE_LOCK = threading.Lock()
+_VERSION_CACHE_SECONDS = 30
+
+
+def _http_get(path, headers=None, timeout=4):
+    request = urllib.request.Request(RESOURCE_SERVER_URL + path, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read(4096).decode("utf-8", "replace").strip()
+
+
+def current_data_version():
+    """The resource version 9555 serves right now (cached briefly)."""
+    with _VERSION_CACHE_LOCK:
+        if (_VERSION_CACHE["value"] is not None
+                and time.time() - _VERSION_CACHE["time"] < _VERSION_CACHE_SECONDS):
+            return _VERSION_CACHE["value"]
+    try:
+        value = _http_get("/ATG_VERSION")
+        if value.isdigit():
+            with _VERSION_CACHE_LOCK:
+                _VERSION_CACHE["value"] = value
+                _VERSION_CACHE["time"] = time.time()
+            return value
+    except Exception as exc:
+        print("[VERSION] could not read version from 9555:", repr(exc))
+    with _VERSION_CACHE_LOCK:
+        return _VERSION_CACHE["value"] or DATA_VERSION
+
+
+def account_download_status(account_id):
+    """Return (download_flag, data_version) for this login account."""
+    version = current_data_version()
+    if not ACCOUNT_STATUS_TOKEN:
+        print("[VERIFY] ACCOUNT_STATUS_TOKEN not set; using city download (flag 0)")
+        return 0, version
+    try:
+        raw = _http_get("/ATG_ACCOUNT_STATUS/" + urllib.request.quote(account_id, safe=""),
+                        headers={"X-ATG-Token": ACCOUNT_STATUS_TOKEN})
+        status = json.loads(raw)
+        if str(status.get("version", "")).isdigit():
+            version = str(status["version"])
+        flag = 1 if status.get("rewarded") else 0
+        print(f"[VERIFY] account download decision: flag={flag} version={version}")
+        return flag, version
+    except Exception as exc:
+        print("[VERIFY] account status unavailable, using city download (flag 0):", repr(exc))
+        return 0, version
+
+
+
 def _write_accounts_file(accs, keep_backup=True):
     """Write the login database atomically; return False if persistence fails."""
     if not isinstance(accs, dict):
@@ -344,18 +413,19 @@ def build_visitor_response(uid, key, state=0):
     return encode_sproto([(0, uid), (1, key), (2, state)])
 
 
-def build_verify_response(session, game_servers, state=0):
+def build_verify_response(session, game_servers, state=0, download_flag=0, data_version=None):
     return encode_sproto([
         (0, state),
         (1, session),
         (2, [struct.pack("<I", len(s)) + s for s in game_servers]),
         (3, "302#303"), # Recommended Europe servers
         (5, GAME_VERSION), # versionCode: must match APK's GameVersion
-        (6, DATA_VERSION),       # dataVersionCode
-        # Do not download expansion bundles during login.  When the APK shows
-        # its city "Download / With New Car" tip, DownloadTipRootLogic.Reset()
-        # changes this flag to 1 and starts the same native flow from 9555.
-        (7, 0),           # downloadFlag: defer expansion download to city tip
+        (6, data_version or current_data_version()),   # dataVersionCode: live 9555 version
+        # downloadFlag 0 = new account: download later from the city tip on 9555
+        #                  (DownloadTipRootLogic.Reset() switches the flag to 1 there).
+        # downloadFlag 1 = account already claimed the download reward: the APK
+        #                  downloads the latest files during this login.
+        (7, 1 if download_flag else 0),
         (8,
             "Welcome to Auto Theft Revival!\n"
             "I am working so hard to bring the OG game back as it was before.\n"
@@ -459,14 +529,14 @@ def handle_message(msg, session, body=None):
             build_game_server(14, "AM-004(UTC-4)", GAME_HOST, GAME_PORT, 0, -4),
             build_game_server(15, "AM-005(UTC-4)", GAME_HOST, GAME_PORT, 0, -4),
         ]
-        log("[VERIFY] Sending downloadFlag=0 (deferred city reward download)")
-        return build_verify_response(session, servers, 0)
+        download_flag, data_version = account_download_status(account_id)
+        return build_verify_response(session, servers, 0, download_flag, data_version)
 
     if msg == 4:
         return encode_sproto([
             (0, 2), # type: 2
             (1, GAME_VERSION), # versionCode
-            (2, DATA_VERSION),       # dataVersionCode
+            (2, current_data_version()),  # dataVersionCode: live 9555 version
             (3, 1)            # serverLevel
         ])
 
