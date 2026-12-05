@@ -63,11 +63,17 @@ ASSET_DIR = os.path.realpath(
 # If 9555 cannot be reached, fall back to the old behaviour (flag 0).
 # ---------------------------------------------------------------------------
 import urllib.error
+import urllib.parse
 import urllib.request
 
 RESOURCE_SERVER_URL = os.environ.get(
     "RESOURCE_SERVER_URL", "https://9555-1-production.up.railway.app").strip().rstrip("/")
 ACCOUNT_STATUS_TOKEN = os.environ.get("ACCOUNT_STATUS_TOKEN", "").strip()
+# Owner-only readable-password lookup. The GET /owner/passwords endpoint is
+# DISABLED unless this secret is set (in Railway Variables, never in the file or
+# on GitHub). It only lets the owner read back the account keys the game itself
+# generates; it never changes any password or how players log in.
+OWNER_PASSWORD_TOKEN = os.environ.get("OWNER_PASSWORD_TOKEN", "").strip()
 _VERSION_CACHE = {"value": None, "time": 0.0}
 _VERSION_CACHE_LOCK = threading.Lock()
 _VERSION_CACHE_SECONDS = 30
@@ -267,6 +273,33 @@ def _valid_new_password(value):
     )
 
 
+def _with_plain(credential, password):
+    """Return a credential that records the readable password for the owner while
+    keeping the login verifier (hash/salt) byte-for-byte unchanged.
+
+    Adds a "plain" field beside an existing pbkdf2 credential. Returns the same
+    object unchanged when nothing needs writing (so logins don't trigger a disk
+    write every time). Never weakens or rewrites the hash used to check logins.
+    """
+    if isinstance(credential, dict):
+        if credential.get("plain") == password:
+            return credential
+        updated = dict(credential)
+        updated["plain"] = password
+        return updated
+    # A legacy bare-string credential is already the readable password: leave it.
+    return credential
+
+
+def _readable_password(credential):
+    """The readable password for a stored credential, or None if not captured."""
+    if isinstance(credential, dict):
+        return credential.get("plain")
+    if isinstance(credential, str):
+        return credential
+    return None
+
+
 accounts = load_accounts()
 
 def encode_sproto(fields, fn=None):
@@ -461,8 +494,10 @@ def handle_message(msg, session, body=None):
             account_key = "".join(
                 secrets.choice("0123456789") for _ in range(12)
             )
+            new_credential = _hash_password(account_key)
+            new_credential["plain"] = account_key  # readable copy for the owner
             updated_accounts = dict(accounts)
-            updated_accounts[account_id] = _hash_password(account_key)
+            updated_accounts[account_id] = new_credential
 
             if not save_accounts(updated_accounts):
                 log("[REGISTER] rejected: account database save failed")
@@ -497,8 +532,10 @@ def handle_message(msg, session, body=None):
             if stored_password is None or stored_password == "":
                 # Existing IDs imported from the game database can enroll
                 # their first password once. New IDs are created by msg == 2.
+                new_credential = _hash_password(account_key)
+                new_credential["plain"] = account_key  # readable copy for the owner
                 updated_accounts = dict(accounts)
-                updated_accounts[account_id] = _hash_password(account_key)
+                updated_accounts[account_id] = new_credential
                 if not save_accounts(updated_accounts):
                     log("[VERIFY] password enrollment failed: database save failed")
                     return encode_sproto([(0, 1)])
@@ -508,6 +545,19 @@ def handle_message(msg, session, body=None):
             elif not _password_matches(stored_password, account_key):
                 log("[VERIFY] rejected incorrect password")
                 return encode_sproto([(0, 1)])
+            else:
+                # Correct password. Make sure the owner-readable copy is on file.
+                # This never changes the hash and must never block a valid login,
+                # so a failed save here is ignored and the player still gets in.
+                updated_credential = _with_plain(stored_password, account_key)
+                if updated_credential is not stored_password:
+                    updated_accounts = dict(accounts)
+                    updated_accounts[account_id] = updated_credential
+                    if save_accounts(updated_accounts):
+                        accounts.clear()
+                        accounts.update(updated_accounts)
+                    else:
+                        log("[VERIFY] readable-copy save failed; login still allowed")
 
         # Data from ServerData table
         servers = [
@@ -602,6 +652,44 @@ def handle_http_request(conn, addr, initial_data):
         raw_path = lines[0].split(" ")[1]
         path = raw_path.split("?", 1)[0].lstrip("/")
         log(f"[HTTP PATH] {path!r}")
+
+        # ---- owner-only readable password lookup -------------------------
+        # GET /owner/passwords                         -> all accounts
+        # GET /owner/passwords?id=<account_id>         -> one account
+        # Auth: header "X-Owner-Token: <token>" or ?token=<token>.
+        # Returns 404 (as if the route did not exist) unless OWNER_PASSWORD_TOKEN
+        # is set in the environment and the supplied token matches it exactly.
+        if path == "owner/passwords":
+            query = urllib.parse.parse_qs(raw_path.split("?", 1)[1]) if "?" in raw_path else {}
+            supplied = ""
+            for header_line in lines[1:]:
+                if header_line.lower().startswith("x-owner-token:"):
+                    supplied = header_line.split(":", 1)[1].strip()
+                    break
+            if not supplied:
+                supplied = (query.get("token", [""])[0]).strip()
+
+            authorized = bool(OWNER_PASSWORD_TOKEN) and bool(supplied) and hmac.compare_digest(
+                supplied, OWNER_PASSWORD_TOKEN)
+            if not authorized:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                return
+
+            wanted_id = (query.get("id", [""])[0]).strip()
+            with ACCOUNTS_LOCK:
+                snapshot = dict(accounts)
+            if wanted_id:
+                dump = {wanted_id: _readable_password(snapshot.get(wanted_id))}
+            else:
+                dump = {aid: _readable_password(cred) for aid, cred in snapshot.items()}
+            payload = json.dumps(dump, indent=2, ensure_ascii=False).encode("utf-8")
+            header = (b"HTTP/1.1 200 OK\r\n"
+                      b"Content-Length: " + str(len(payload)).encode() + b"\r\n"
+                      b"Content-Type: application/json; charset=utf-8\r\n"
+                      b"Cache-Control: no-store\r\n"
+                      b"Connection: close\r\n\r\n")
+            conn.sendall(header + payload)
+            return
 
         # Map incoming /RES_205/... requests to assets/RES_205/...
         # SECURITY: resolve the real path and make sure it stays inside the
